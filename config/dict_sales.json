@@ -1,0 +1,12 @@
+{
+  "platform_choices": [
+    "メルカリ"
+  ],
+  "shipping_choices": [],
+  "normalize": {
+    "platform": {
+      "らくらくメルカリ便": "メルカリ"
+    },
+    "shipping": {}
+  }
+}

@@ -1,0 +1,19 @@
+﻿{
+  "partners": [
+    {
+      "name": "セカンドストリート",
+      "partner_type": "法人",
+      "license_no": "541162001000"
+    },
+    {
+      "name": "トレジャーファクトリー",
+      "partner_type": "法人",
+      "license_no": "794820420938"
+    }
+  ],
+  "sales_platforms": [
+    "メルカリ",
+    "ラクマ",
+    "ヤフオク"
+  ]
+}

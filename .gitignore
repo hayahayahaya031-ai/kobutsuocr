@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# App secrets / user data
+config/app_settings.json
+config/*token*.json
+token.json
+**/token.json
+service_account.json
+**/service_account*.json
+
+# Logs / temp
+*.log
+temp/
+tmp/
+*.tmp
