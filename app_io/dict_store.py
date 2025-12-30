@@ -13,6 +13,7 @@ def _default_purchase() -> Dict[str, Any]:
     return {
         "supplier_name_choices": [],
         "supplier_address_choices": [],
+        "item_name_words": [],
         "item_name_choices": [],
         "normalize": {
             "supplier_name": {},
@@ -66,6 +67,11 @@ def load_purchase_dict() -> Dict[str, Any]:
             _CACHE["purchase"].update(data)
         except Exception:
             pass
+    words = _CACHE["purchase"].get("item_name_words") or []
+    if not words:
+        legacy = _CACHE["purchase"].get("item_name_choices") or []
+        if legacy:
+            _CACHE["purchase"]["item_name_words"] = legacy
     return _CACHE["purchase"]
 
 

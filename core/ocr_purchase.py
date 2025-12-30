@@ -200,14 +200,26 @@ def run_purchase_ocr(paths: List[str]) -> Dict[str, Any]:
 
     raw_results: List[Any] = []
 
+    def _extract_raw_text(value: Any) -> str:
+        if isinstance(value, dict):
+            for key in ("raw_text", "text", "raw", "parsed"):
+                candidate = value.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate
+        if isinstance(value, str):
+            return value
+        return ""
+
     for path in paths:
         image_path = ensure_image_path(path)
         raw = adapter.extract(image_path)
+        raw_text = _extract_raw_text(raw)
 
         # Debug before parsing
         print("DEBUG RAW OCR (type):", type(raw))
-        # repr() にしておくと改行が潰れて見やすい
-        print("DEBUG RAW OCR (raw):", repr(raw)[:500])
+        if raw_text:
+            snippet = raw_text[:500].replace("\n", "\\n")
+            print("DEBUG RAW OCR (raw_text):", snippet)
 
         # If the OCR adapter returned JSON as a string, try to parse it.
         if isinstance(raw, str):
@@ -218,6 +230,9 @@ def run_purchase_ocr(paths: List[str]) -> Dict[str, Any]:
             except json.JSONDecodeError:
                 print("WARN: OCR result is a non-JSON string; wrapping as raw_text.")
                 raw = {"raw_text": raw}
+
+        if isinstance(raw, dict) and raw_text:
+            raw.setdefault("raw_text", raw_text)
 
         raw_results.append(raw)
 
@@ -267,6 +282,7 @@ def ocr_to_purchase_form(raw_results: List[Any]) -> Dict[str, Any]:
         "purchase_shipping": "",
     }
     items: List[Dict[str, Any]] = []
+    raw_texts: List[str] = []
 
     amount_candidates: set[float] = set()
 
@@ -398,6 +414,8 @@ def ocr_to_purchase_form(raw_results: List[Any]) -> Dict[str, Any]:
 
         # JSON string → まずパースを試す
         if isinstance(obj, str):
+            if obj.strip():
+                raw_texts.append(obj)
             try:
                 parsed = json.loads(strip_code_fence(obj))
             except json.JSONDecodeError:
@@ -407,6 +425,9 @@ def ocr_to_purchase_form(raw_results: List[Any]) -> Dict[str, Any]:
 
         # dict
         if isinstance(obj, dict):
+            raw_text = obj.get("raw_text")
+            if isinstance(raw_text, str) and raw_text.strip():
+                raw_texts.append(raw_text)
             # この dict に含まれる値を金額候補としてチェック
             for v in obj.values():
                 collect_number(v)
@@ -479,4 +500,5 @@ def ocr_to_purchase_form(raw_results: List[Any]) -> Dict[str, Any]:
         "shared": shared,
         "items": items,
         "amount_candidates": sorted_amounts,
+        "raw_text": raw_texts[0] if raw_texts else "",
     }

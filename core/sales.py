@@ -1,4 +1,5 @@
 from typing import List, Dict, Any
+from datetime import date, datetime
 from .models import SalesShared, SalesItem
 
 
@@ -31,6 +32,17 @@ def _empty_if_zero(value: int) -> Any:
     return "" if value == 0 else value
 
 
+def fmt_date_slash(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%Y/%m/%d")
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return ""
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return text.replace("-", "/")
+    return text
+
+
 def build_sales_rows(shared: SalesShared, items: List[SalesItem]) -> List[Dict[str, Any]]:
     """
     Given shared sales info and a list of items,
@@ -59,7 +71,7 @@ def build_sales_rows(shared: SalesShared, items: List[SalesItem]) -> List[Dict[s
             "仕入先住所": "",
             "古物商許諾番号": "",
             "仕入先属性": "",
-            "販売日": shared.date,
+            "販売日": fmt_date_slash(shared.date),
             "販売金額": item.price,
             "手数料": _empty_if_zero(row_fee),
             "送料": _empty_if_zero(row_shipping),

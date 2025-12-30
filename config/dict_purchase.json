@@ -1,6 +1,7 @@
 {
   "supplier_name_choices": [],
   "supplier_address_choices": [],
+  "item_name_words": [],
   "item_name_choices": [],
   "normalize": {
     "supplier_name": {},

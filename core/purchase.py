@@ -1,4 +1,5 @@
 from typing import List, Dict, Any
+from datetime import date, datetime
 from .models import PurchaseShared, PurchaseItem
 
 
@@ -21,8 +22,9 @@ def _allocate_amount_per_item(total: int, prices: list[int]) -> list[int]:
         running_sum += share
 
     diff = total - running_sum
-    if raw:
-        raw[-1] += diff
+    if diff > 0:
+        for i in range(min(diff, len(raw))):
+            raw[i] += 1
     return raw
 
 
@@ -31,13 +33,28 @@ def _empty_if_zero(value: int) -> Any:
     return "" if value == 0 else value
 
 
-def build_purchase_rows(shared: PurchaseShared, items: List[PurchaseItem]) -> List[Dict[str, Any]]:
+def fmt_date_slash(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%Y/%m/%d")
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return ""
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return text.replace("-", "/")
+    return text
+
+
+def build_purchase_rows(
+    shared: PurchaseShared,
+    items: List[PurchaseItem],
+    bulk_mode: bool = False,
+) -> List[Dict[str, Any]]:
     """
     Given shared purchase info and a list of items,
     return a list of dicts representing rows to append to a Google Sheet.
 
     Each row dict uses Japanese column headers matching the sheet.
-    Fee and shipping are apportioned equally across non-empty items (remainders distributed from the last item).
+    Fee and shipping are apportioned equally across non-empty items (remainders distributed from the first item).
     """
     rows: List[Dict[str, Any]] = []
 
@@ -78,7 +95,12 @@ def build_purchase_rows(shared: PurchaseShared, items: List[PurchaseItem]) -> Li
         row_shipping = shipping_per_item[idx] if idx < len(shipping_per_item) else 0
 
         item_price = _safe_int(item.price)
-        purchase_cost = item_price + row_fee + row_shipping
+        item_qty = _safe_int(getattr(item, "qty", 0))
+        if bulk_mode:
+            # In bulk mode, unit price already includes fee/shipping.
+            purchase_cost = item_price * item_qty
+        else:
+            purchase_cost = item_price + row_fee + row_shipping
 
         row: Dict[str, Any] = {
             "状態": "在庫",
@@ -87,7 +109,7 @@ def build_purchase_rows(shared: PurchaseShared, items: List[PurchaseItem]) -> Li
             "数量": item.qty,
             "シリアル番号": item.model,
             "特徴": item.features,
-            "仕入日": shared.date,
+            "仕入日": fmt_date_slash(shared.date),
             "仕入金額": purchase_cost,
             "仕入先名": shared.supplier_name,
             "仕入先住所": shared.supplier_address,

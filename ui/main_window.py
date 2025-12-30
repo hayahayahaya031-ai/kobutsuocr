@@ -3,7 +3,7 @@
     QLineEdit, QSpinBox, QTableWidget, QTableWidgetItem,
     QPushButton, QFormLayout, QGroupBox, QHeaderView, QMessageBox, QFileDialog,
     QComboBox, QLabel, QLayout, QPlainTextEdit, QSizePolicy, QApplication, QAbstractItemView,
-    QCheckBox
+    QCheckBox, QCompleter
 )
 
 from PySide6.QtCore import Signal, Qt, QSignalBlocker
@@ -25,8 +25,6 @@ from app.adapter.sales_ocr import run_sales_ocr
 from app_io.i18n import get_text
 from app_io.settings_store import load_settings, save_settings
 from app_io.dict_store import (
-    load_sales_dict,
-    save_sales_dict,
     load_purchase_dict,
     save_purchase_dict,
 )
@@ -80,17 +78,122 @@ def normalize_text(value: str, mapping: Dict[str, str]) -> str:
         return str(lower_map[key]).strip()
     return text
 
+def normalize_date_str(value: str) -> str:
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return ""
+    m = re.match(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$", text)
+    if m:
+        y, mo, d = m.groups()
+        return f"{int(y)}/{int(mo)}/{int(d)}"
+    m = re.match(r"^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$", text)
+    if m:
+        y, mo, d = m.groups()
+        return f"{int(y)}/{int(mo)}/{int(d)}"
+    return text
+
+def extract_date_candidates(raw_text: str, default_year: int | None = None) -> list[str]:
+    if not raw_text:
+        return []
+
+    full_year_patterns = [
+        r"\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b",
+        r"\b(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\b",
+        r"\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\s+\d{1,2}:\d{2}\b",
+    ]
+    no_year_patterns = [
+        r"\b(\d{1,2})[/-](\d{1,2})\b",
+        r"\b(\d{1,2})\s*月\s*(\d{1,2})\s*日\b",
+    ]
+
+    year_known: list[tuple[int, int, int]] = []
+    inferred: list[tuple[int, int, int]] = []
+
+    for pat in full_year_patterns:
+        for match in re.finditer(pat, raw_text):
+            y, mo, d = match.groups()
+            try:
+                year_known.append((int(y), int(mo), int(d)))
+            except Exception:
+                continue
+
+    def _most_common_year(values: list[tuple[int, int, int]]) -> int | None:
+        if not values:
+            return None
+        counts: dict[int, int] = {}
+        for y, _, _ in values:
+            counts[y] = counts.get(y, 0) + 1
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    inferred_year = _most_common_year(year_known)
+    if inferred_year is None:
+        inferred_year = default_year or datetime.now().year
+
+    for pat in no_year_patterns:
+        for match in re.finditer(pat, raw_text):
+            mo, d = match.groups()
+            try:
+                month = int(mo)
+                day = int(d)
+            except Exception:
+                continue
+            inferred.append((inferred_year, month, day))
+
+    def normalize_tuples(items: list[tuple[int, int, int]]) -> list[str]:
+        normalized = []
+        for y, mo, d in items:
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                normalized.append(f"{y}/{mo}/{d}")
+        return normalized
+
+    year_known_norm = normalize_tuples(year_known)
+    inferred_norm = normalize_tuples(inferred)
+
+    year_known_sorted = _sort_dates_desc(_dedupe_preserve(year_known_norm))
+    inferred_sorted = _sort_dates_desc(_dedupe_preserve(inferred_norm))
+    return _dedupe_preserve(year_known_sorted + inferred_sorted)
+
+def _dedupe_preserve(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        val = str(item).strip()
+        if val and val not in seen:
+            seen.add(val)
+            result.append(val)
+    return result
+
+def _sort_dates_desc(candidates: list[str]) -> list[str]:
+    def key(val: str) -> tuple[int, int, int]:
+        m = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})$", val)
+        if not m:
+            return (0, 0, 0)
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return sorted(candidates, key=key, reverse=True)
+
+def apply_substitution(text: str, mapping: Dict[str, str]) -> str:
+    if text is None:
+        return ""
+    result = str(text)
+    if not result:
+        return result
+    keys = sorted((mapping or {}).keys(), key=lambda k: len(str(k)), reverse=True)
+    for src in keys:
+        if src is None:
+            continue
+        dst = mapping.get(src)
+        result = result.replace(str(src), "" if dst is None else str(dst))
+    return result
+
 class DictionaryTab(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._sales = load_sales_dict()
         self._purchase = load_purchase_dict()
 
         layout = QVBoxLayout(self)
         self.tab_widget = QTabWidget()
 
         self._build_purchase_tab()
-        self._build_sales_tab()
 
         layout.addWidget(self.tab_widget)
 
@@ -113,9 +216,8 @@ class DictionaryTab(QWidget):
             "\n".join(self._purchase.get("supplier_address_choices", []))
         )
         self.p_item_name_edit = QPlainTextEdit()
-        self.p_item_name_edit.setPlainText(
-            "\n".join(self._purchase.get("item_name_choices", []))
-        )
+        item_words = self._purchase.get("item_name_words") or self._purchase.get("item_name_choices", [])
+        self.p_item_name_edit.setPlainText("\n".join(item_words))
         choices_layout.addRow(
             get_text("dict_supplier_name_choices_label"),
             self.p_supplier_name_edit,
@@ -171,39 +273,6 @@ class DictionaryTab(QWidget):
 
         tab_layout.addWidget(normalize_group)
         self.tab_widget.addTab(tab, get_text("purchase_dict_tab_title"))
-
-    def _build_sales_tab(self) -> None:
-        tab = QWidget()
-        tab_layout = QVBoxLayout(tab)
-
-        choices_group = QGroupBox(get_text("dict_group_choices_title"))
-        choices_layout = QFormLayout(choices_group)
-        self.s_platform_choices_edit = QPlainTextEdit()
-        self.s_platform_choices_edit.setPlainText(
-            "\n".join(self._sales.get("platform_choices", []))
-        )
-        choices_layout.addRow(
-            get_text("dict_platform_choices_label"), self.s_platform_choices_edit
-        )
-        tab_layout.addWidget(choices_group)
-
-        normalize_group = QGroupBox(get_text("dict_group_normalize_title"))
-        normalize_layout = QVBoxLayout(normalize_group)
-
-        self.s_platform_table = self._create_table_widget()
-        self._populate_table(
-            self.s_platform_table,
-            (self._sales.get("normalize") or {}).get("platform", {}),
-        )
-        normalize_layout.addLayout(
-            self._make_table_block(
-                get_text("dict_platform_normalize_title"),
-                self.s_platform_table,
-            )
-        )
-
-        tab_layout.addWidget(normalize_group)
-        self.tab_widget.addTab(tab, get_text("sales_dict_tab_title"))
 
     def _create_table_widget(self) -> QTableWidget:
         table = QTableWidget()
@@ -263,6 +332,11 @@ class DictionaryTab(QWidget):
         return result
 
     def _on_save_clicked(self) -> None:
+        item_words = [
+            line.strip()
+            for line in self.p_item_name_edit.toPlainText().splitlines()
+            if line.strip()
+        ]
         purchase_data = {
             "supplier_name_choices": [
                 line.strip()
@@ -274,11 +348,8 @@ class DictionaryTab(QWidget):
                 for line in self.p_supplier_address_edit.toPlainText().splitlines()
                 if line.strip()
             ],
-            "item_name_choices": [
-                line.strip()
-                for line in self.p_item_name_edit.toPlainText().splitlines()
-                if line.strip()
-            ],
+            "item_name_words": item_words,
+            "item_name_choices": item_words,
             "normalize": {
                 "supplier_name": self._collect_table(self.p_supplier_name_table),
                 "supplier_address": self._collect_table(
@@ -289,22 +360,6 @@ class DictionaryTab(QWidget):
         }
         self._purchase = purchase_data
         save_purchase_dict(purchase_data)
-
-        sales_normalize = self._sales.get("normalize") or {}
-        sales_data = {
-            "platform_choices": [
-                line.strip()
-                for line in self.s_platform_choices_edit.toPlainText().splitlines()
-                if line.strip()
-            ],
-            "shipping_choices": self._sales.get("shipping_choices", []),
-            "normalize": {
-                "platform": self._collect_table(self.s_platform_table),
-                "shipping": sales_normalize.get("shipping", {}),
-            },
-        }
-        self._sales = sales_data
-        save_sales_dict(sales_data)
         QMessageBox.information(self, "Saved", get_text("dict_saved_msg"))
 
 
@@ -434,6 +489,11 @@ class PartnersTab(QWidget):
         save_partners_config(partners, platforms)
         invalidate_cache()
         self.partners_updated.emit()
+        window = self.window()
+        if hasattr(window, "sales_tab"):
+            refresh = getattr(window.sales_tab, "_refresh_sales_platform_candidates", None)
+            if callable(refresh):
+                refresh()
         QMessageBox.information(self, "Saved", get_text("partners_saved_msg"))
 
     def _to_display_type(self, value: str) -> str:
@@ -498,6 +558,11 @@ class PartnersTab(QWidget):
         save_sales_platforms(platforms)
         invalidate_cache()
         self.partners_updated.emit()
+        window = self.window()
+        if hasattr(window, "sales_tab"):
+            refresh = getattr(window.sales_tab, "_refresh_sales_platform_candidates", None)
+            if callable(refresh):
+                refresh()
         QMessageBox.information(self, "Saved", get_text("partners_saved_msg"))
 
     def _commit_platform_edits(self) -> None:
@@ -754,6 +819,9 @@ class PurchaseTab(QWidget):
         self._dict_purchase = load_purchase_dict()
         self._last_ocr_raw: Dict[str, Any] | None = None
         self._last_ocr_normalized: Dict[str, Any] | None = None
+        self._bulk_purchase_mode = False
+        self._bulk_applying = False
+        self._ui_applying = False
         self.init_ui()
         self._connect_signals()
 
@@ -762,7 +830,9 @@ class PurchaseTab(QWidget):
 
         ocr_row = QHBoxLayout()
         self.btn_purchase_ocr = QPushButton(get_text("purchase_import_btn"))
+        self.btn_purchase_clear = QPushButton(get_text("btn_clear_all"))
         ocr_row.addWidget(self.btn_purchase_ocr)
+        ocr_row.addWidget(self.btn_purchase_clear)
         ocr_row.addStretch()
         layout.addLayout(ocr_row)
 
@@ -770,8 +840,10 @@ class PurchaseTab(QWidget):
         shared_group = QGroupBox(get_text("purchase_shared_group_title"))
         shared_layout = QFormLayout()
 
-        self.date_edit = QLineEdit()
-        self.date_edit.setPlaceholderText("YYYY-MM-DD")
+        self.date_edit = QComboBox()
+        self.date_edit.setEditable(True)
+        if self.date_edit.lineEdit() is not None:
+            self.date_edit.lineEdit().setPlaceholderText("YYYY/M/D")
         supplier_name_row = QWidget()
         supplier_name_layout = QHBoxLayout(supplier_name_row)
         supplier_name_layout.setContentsMargins(0, 0, 0, 0)
@@ -813,9 +885,14 @@ class PurchaseTab(QWidget):
         self.split_count_spin.setValue(1)
         self.split_count_spin.valueChanged.connect(self.update_item_table_rows)
         self.bulk_purchase_mode_checkbox = QCheckBox("まとめ仕入れモード")
+        self.bulk_shipping_combo = QComboBox()
+        self.bulk_shipping_combo.setEditable(True)
+        self.bulk_fee_combo = QComboBox()
+        self.bulk_fee_combo.setEditable(True)
+        self.bulk_item_subtotal_combo = QComboBox()
+        self.bulk_item_subtotal_combo.setEditable(True)
         self.purchase_total_amount_edit = QLineEdit()
-        self.purchase_shipping_total_edit = QLineEdit()
-        self.purchase_fee_total_edit = QLineEdit()
+        self.purchase_total_amount_edit.setReadOnly(True)
 
         shared_layout.addRow(get_text("purchase_date_label") + ":", self.date_edit)
         shared_layout.addRow(get_text("purchase_supplier_name_label") + ":", supplier_name_row)
@@ -826,9 +903,10 @@ class PurchaseTab(QWidget):
         shared_layout.addRow(get_text("purchase_shipping_label") + ":", shipping_row_widget)
         shared_layout.addRow(get_text("purchase_split_count_label") + ":", self.split_count_spin)
         shared_layout.addRow(self.bulk_purchase_mode_checkbox)
-        shared_layout.addRow("合計金額", self.purchase_total_amount_edit)
-        shared_layout.addRow("送料合計", self.purchase_shipping_total_edit)
-        shared_layout.addRow("手数料合計", self.purchase_fee_total_edit)
+        shared_layout.addRow(get_text("bulk_shipping_label") + ":", self.bulk_shipping_combo)
+        shared_layout.addRow(get_text("bulk_fee_label") + ":", self.bulk_fee_combo)
+        shared_layout.addRow(get_text("bulk_item_subtotal_label") + ":", self.bulk_item_subtotal_combo)
+        shared_layout.addRow(get_text("bulk_total_amount_label") + ":", self.purchase_total_amount_edit)
 
         shared_group.setLayout(shared_layout)
         layout.addWidget(shared_group)
@@ -845,7 +923,15 @@ class PurchaseTab(QWidget):
             get_text("purchase_table_col_model"),
             get_text("purchase_table_col_features"),
         ])
-        self.items_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        header = self.items_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.items_table.setColumnWidth(1, 60)
+        self.items_table.setColumnWidth(2, 90)
         items_layout.addWidget(self.items_table)
 
         name_price_row = QHBoxLayout()
@@ -883,22 +969,197 @@ class PurchaseTab(QWidget):
 
     def _connect_signals(self) -> None:
         self.btn_purchase_ocr.clicked.connect(self._on_purchase_ocr_clicked)
+        self.btn_purchase_clear.clicked.connect(self._on_clear_all_clicked)
         self.append_btn.clicked.connect(self.on_append)
         self.supplier_combo.currentTextChanged.connect(self._on_partner_selected)
         self.bulk_purchase_mode_checkbox.toggled.connect(
             self._on_bulk_purchase_mode_changed
         )
         self.bulk_purchase_mode_checkbox.toggled.connect(self._apply_bulk_allocation)
-        self.purchase_total_amount_edit.textChanged.connect(self._apply_bulk_allocation)
-        self.purchase_shipping_total_edit.textChanged.connect(self._apply_bulk_allocation)
-        self.purchase_fee_total_edit.textChanged.connect(self._apply_bulk_allocation)
+        self.purchase_total_amount_edit.textChanged.connect(self._apply_bulk_unit_prices)
+        self.bulk_shipping_combo.currentTextChanged.connect(self._on_bulk_amount_changed)
+        self.bulk_fee_combo.currentTextChanged.connect(self._on_bulk_amount_changed)
+        self.bulk_item_subtotal_combo.currentTextChanged.connect(self._on_bulk_amount_changed)
         self.items_table.itemChanged.connect(self._on_purchase_item_changed)
+        self.items_table.model().rowsInserted.connect(self._on_items_rows_changed)
+        self.items_table.model().rowsRemoved.connect(self._on_items_rows_changed)
         self._on_bulk_purchase_mode_changed(False)
+
+    def _on_clear_all_clicked(self) -> None:
+        result = QMessageBox.question(
+            self,
+            get_text("dlg_confirm"),
+            get_text("msg_clear_all_confirm"),
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if result != QMessageBox.Yes:
+            return
+        self.clear_all_inputs()
+
+    def clear_all_inputs(self) -> None:
+        blockers = []
+        widget_names = (
+            "date_edit",
+            "supplier_combo",
+            "supplier_name_edit",
+            "supplier_address_edit",
+            "license_no_combo",
+            "partner_type_combo",
+            "purchase_fee_edit",
+            "purchase_fee_combo",
+            "purchase_shipping_edit",
+            "purchase_shipping_combo",
+            "split_count_spin",
+            "bulk_purchase_mode_checkbox",
+            "bulk_shipping_combo",
+            "bulk_fee_combo",
+            "bulk_item_subtotal_combo",
+            "purchase_total_amount_edit",
+            "item_name_combo",
+            "item_price_combo",
+            "items_table",
+        )
+        for name in widget_names:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                blockers.append(QSignalBlocker(widget))
+
+        date_edit = getattr(self, "date_edit", None)
+        if isinstance(date_edit, QComboBox):
+            date_edit.setCurrentIndex(-1)
+            date_edit.setCurrentText("")
+        elif isinstance(date_edit, QLineEdit):
+            date_edit.setText("")
+
+        supplier_combo = getattr(self, "supplier_combo", None)
+        if isinstance(supplier_combo, QComboBox):
+            supplier_combo.setCurrentText("")
+        supplier_name_edit = getattr(self, "supplier_name_edit", None)
+        if isinstance(supplier_name_edit, QLineEdit):
+            supplier_name_edit.setText("")
+        supplier_address_edit = getattr(self, "supplier_address_edit", None)
+        if isinstance(supplier_address_edit, QLineEdit):
+            supplier_address_edit.setText("")
+        license_no_combo = getattr(self, "license_no_combo", None)
+        if isinstance(license_no_combo, QComboBox):
+            license_no_combo.setCurrentIndex(0)
+        partner_type_combo = getattr(self, "partner_type_combo", None)
+        if isinstance(partner_type_combo, QComboBox):
+            partner_type_combo.setCurrentIndex(0)
+
+        purchase_fee_edit = getattr(self, "purchase_fee_edit", None)
+        if isinstance(purchase_fee_edit, QLineEdit):
+            purchase_fee_edit.setText("0")
+        purchase_shipping_edit = getattr(self, "purchase_shipping_edit", None)
+        if isinstance(purchase_shipping_edit, QLineEdit):
+            purchase_shipping_edit.setText("0")
+        purchase_fee_combo = getattr(self, "purchase_fee_combo", None)
+        if isinstance(purchase_fee_combo, QComboBox):
+            purchase_fee_combo.setCurrentIndex(-1)
+        purchase_shipping_combo = getattr(self, "purchase_shipping_combo", None)
+        if isinstance(purchase_shipping_combo, QComboBox):
+            purchase_shipping_combo.setCurrentIndex(-1)
+
+        split_count_spin = getattr(self, "split_count_spin", None)
+        if isinstance(split_count_spin, QSpinBox):
+            split_count_spin.setValue(1)
+        bulk_checkbox = getattr(self, "bulk_purchase_mode_checkbox", None)
+        if isinstance(bulk_checkbox, QCheckBox):
+            bulk_checkbox.setChecked(False)
+        self._bulk_purchase_mode = False
+
+        total_edit = getattr(self, "purchase_total_amount_edit", None)
+        if isinstance(total_edit, QLineEdit):
+            total_edit.setText("0")
+        bulk_shipping_combo = getattr(self, "bulk_shipping_combo", None)
+        if isinstance(bulk_shipping_combo, QComboBox):
+            bulk_shipping_combo.setCurrentText("0")
+        bulk_fee_combo = getattr(self, "bulk_fee_combo", None)
+        if isinstance(bulk_fee_combo, QComboBox):
+            bulk_fee_combo.setCurrentText("0")
+        bulk_item_subtotal_combo = getattr(self, "bulk_item_subtotal_combo", None)
+        if isinstance(bulk_item_subtotal_combo, QComboBox):
+            bulk_item_subtotal_combo.setCurrentText("0")
+
+        item_name_combo = getattr(self, "item_name_combo", None)
+        if isinstance(item_name_combo, QComboBox):
+            item_name_combo.setCurrentIndex(-1)
+        item_price_combo = getattr(self, "item_price_combo", None)
+        if isinstance(item_price_combo, QComboBox):
+            item_price_combo.setCurrentIndex(-1)
+
+        items_table = getattr(self, "items_table", None)
+        if isinstance(items_table, QTableWidget):
+            items_table.setRowCount(0)
+            items_table.setRowCount(1)
+            items_table.setItem(0, 0, QTableWidgetItem(""))
+            items_table.setItem(0, 1, QTableWidgetItem("1"))
+            items_table.setItem(0, 2, QTableWidgetItem("0"))
+            items_table.setItem(0, 3, QTableWidgetItem(""))
+            items_table.setItem(0, 4, QTableWidgetItem(""))
+
+        self._last_ocr_raw = None
+        self._last_ocr_normalized = None
+    def _on_purchase_item_changed(self, item):
+        """Sanitize numeric cells (qty/price) and keep table data consistent."""
+        if self._ui_applying:
+            return
+        if self._bulk_applying:
+            return
+        if item is None:
+            return
+
+        col = item.column()
+
+        # Expected columns: 0=name, 1=qty, 2=price, 3=model, 4=features
+        if col not in (1, 2):
+            return
+
+        raw = (item.text() or "").strip()
+
+        # Allow empty -> 0
+        if raw == "":
+            normalized = "0"
+        else:
+            # Remove commas, currency symbols, spaces, etc. Keep digits and a leading '-'.
+            s = raw.replace(",", "")
+            cleaned = []
+            for i, ch in enumerate(s):
+                if ch.isdigit():
+                    cleaned.append(ch)
+                elif ch == "-" and i == 0:
+                    cleaned.append(ch)
+            normalized = "".join(cleaned)
+            if normalized in ("", "-"):
+                normalized = "0"
+
+        if raw == normalized:
+            return
+
+        # Avoid recursive signals while editing
+        try:
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.items_table):
+                item.setText(normalized)
+        except Exception:
+            item.setText(normalized)
+
+        if self._bulk_purchase_mode and col == 1:
+            self._apply_bulk_unit_prices()
 
     def _on_bulk_purchase_mode_changed(self, checked: bool) -> None:
         self.purchase_total_amount_edit.setVisible(checked)
-        self.purchase_shipping_total_edit.setVisible(checked)
-        self.purchase_fee_total_edit.setVisible(checked)
+        self.bulk_shipping_combo.setVisible(checked)
+        self.bulk_fee_combo.setVisible(checked)
+        self.bulk_item_subtotal_combo.setVisible(checked)
+        self.set_bulk_purchase_mode(bool(checked))
+
+    def set_bulk_purchase_mode(self, enabled: bool) -> None:
+        self._bulk_purchase_mode = bool(enabled)
+        if self._bulk_purchase_mode:
+            self._recalc_bulk_total()
+            self._ensure_bulk_row_count()
+            self._apply_bulk_unit_prices()
 
     def _populate_partner_combo(self) -> None:
         names = [p.name for p in self._partners if p.name]
@@ -936,14 +1197,128 @@ class PurchaseTab(QWidget):
         self.license_no_combo.setCurrentText(partner.license_no)
 
     def _populate_purchase_dict_choices(self) -> None:
-        names = self._dict_purchase.get("item_name_choices", [])
+        names = self._get_item_name_words()
         if names:
             self.item_name_combo.clear()
             self.item_name_combo.addItems([""] + [str(n) for n in names])
 
+    def _get_item_name_words(self) -> list[str]:
+        words = self._dict_purchase.get("item_name_words") or self._dict_purchase.get("item_name_choices") or []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for word in words:
+            val = str(word).strip()
+            if val and val not in seen:
+                cleaned.append(val)
+                seen.add(val)
+        return cleaned
+
     def update_item_table_rows(self):
         count = self.split_count_spin.value()
+        if self._bulk_purchase_mode:
+            self._ensure_bulk_row_count()
+            self._apply_bulk_unit_prices()
+            return
         self.items_table.setRowCount(count)
+
+    def _sync_split_count_with_rows(self) -> None:
+        if self._bulk_purchase_mode:
+            return
+        split_count_spin = getattr(self, "split_count_spin", None)
+        if not isinstance(split_count_spin, QSpinBox):
+            return
+        row_count = self.items_table.rowCount()
+        if split_count_spin.value() == row_count:
+            return
+        with QSignalBlocker(split_count_spin):
+            split_count_spin.setValue(row_count)
+
+    def _collect_date_candidates(self, data: Dict[str, Any]) -> list[str]:
+        def from_field(value: Any) -> list[str]:
+            if isinstance(value, dict):
+                raw = []
+                main_val = value.get("main")
+                if main_val not in (None, ""):
+                    raw.append(str(main_val))
+                candidates = value.get("candidates") or []
+                if isinstance(candidates, (list, tuple, set)):
+                    raw.extend([str(c) for c in candidates if c not in (None, "")])
+                return raw
+            if value not in (None, ""):
+                return [str(value)]
+            return []
+
+        candidates: list[str] = []
+        shared = data.get("shared") or {}
+        for key in ("date", "purchase_date", "issue_date", "order_date", "transaction_date"):
+            candidates += from_field(shared.get(key))
+            candidates += from_field(data.get(key))
+
+        raw_text = (
+            data.get("raw_text")
+            or data.get("text")
+            or data.get("raw")
+            or shared.get("raw_text")
+        )
+        if not raw_text and isinstance(getattr(self, "_last_ocr_raw", None), dict):
+            raw_text = (
+                self._last_ocr_raw.get("raw_text")
+                or self._last_ocr_raw.get("text")
+                or self._last_ocr_raw.get("raw")
+            )
+        if isinstance(raw_text, str):
+            candidates += extract_date_candidates(raw_text)
+
+        normalized = [normalize_date_str(c) for c in candidates if c not in (None, "")]
+        unique = _dedupe_preserve(normalized)
+        return _sort_dates_desc(unique)
+
+    def _apply_date_candidates(
+        self,
+        combo: QComboBox,
+        candidates: list[str],
+        preferred: str | None = None,
+    ) -> None:
+        preferred_norm = normalize_date_str(preferred or "")
+        issue_pref = ""
+        if isinstance(getattr(self, "_last_ocr_raw", None), dict):
+            raw_text = (
+                self._last_ocr_raw.get("raw_text")
+                or self._last_ocr_raw.get("text")
+                or self._last_ocr_raw.get("raw")
+            )
+            if isinstance(raw_text, str):
+                match = re.search(
+                    r"発行日\s*[:：]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日",
+                    raw_text,
+                )
+                if match:
+                    y, mo, d = match.groups()
+                    issue_pref = f"{int(y)}/{int(mo)}/{int(d)}"
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(candidates or [""])
+            if issue_pref:
+                idx = combo.findText(issue_pref)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                elif candidates:
+                    combo.setCurrentIndex(0)
+            elif preferred_norm:
+                idx = combo.findText(preferred_norm)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                elif candidates:
+                    combo.setCurrentIndex(0)
+            elif candidates:
+                combo.setCurrentIndex(0)
+
+    def _on_items_rows_changed(self) -> None:
+        if self._bulk_purchase_mode:
+            self._ensure_bulk_row_count()
+            self._apply_bulk_unit_prices()
+            return
+        self._sync_split_count_with_rows()
 
     def read_form(self) -> Tuple[PurchaseShared, List[PurchaseItem]]:
         try:
@@ -956,7 +1331,7 @@ class PurchaseTab(QWidget):
             shipping_value = 0
 
         shared = PurchaseShared(
-            date=self.date_edit.text(),
+            date=self.date_edit.currentText(),
             supplier_name=self.supplier_combo.currentText()
             or self.supplier_name_edit.text(),
             supplier_address=self.supplier_address_edit.text(),
@@ -1006,7 +1381,7 @@ class PurchaseTab(QWidget):
 
     def on_append(self):
         shared, items = self.read_form()
-        rows = build_purchase_rows(shared, items)
+        rows = build_purchase_rows(shared, items, bulk_mode=self._bulk_purchase_mode)
         sheet_id = env.get_spreadsheet_id()
 
         if not sheet_id:
@@ -1051,18 +1426,30 @@ class PurchaseTab(QWidget):
             QMessageBox.critical(self, "OCR Error", f"Purchase OCR failed:\n{exc}")
             return
 
-        self._set_purchase_ui_values(data)
-        self._fill_bulk_fields((data.get("shared") or data))
-        self._fill_bulk_fields((data.get("shared") or data))
+        date_candidates = self._collect_date_candidates(data)
+        self._ui_applying = True
+        try:
+            with QSignalBlocker(self.items_table), QSignalBlocker(self.purchase_total_amount_edit):
+                self._set_purchase_ui_values(data)
+                self._sync_split_count_with_rows()
+                self._fill_bulk_fields(data)
+                self._apply_date_candidates(self.date_edit, date_candidates, self.date_edit.currentText())
+        finally:
+            self._ui_applying = False
+        self._apply_bulk_unit_prices()
 
     def _set_purchase_ui_values(self, data: Dict[str, Any]) -> None:
         shared = data.get("shared", {}) or {}
         amount_candidates = data.get("amount_candidates") or []
 
-        def set_line(edit: QLineEdit, value: Any) -> None:
-            edit.setText(str(value) if value not in (None, "") else "")
+        def set_line(widget: QWidget, value: Any) -> None:
+            text = str(value) if value not in (None, "") else ""
+            if isinstance(widget, QComboBox):
+                widget.setCurrentText(text)
+            elif isinstance(widget, QLineEdit):
+                widget.setText(text)
 
-        set_line(self.date_edit, shared.get("date", ""))
+        set_line(self.date_edit, normalize_date_str(shared.get("date", "")))
         self.reload_partners()
         supplier_val = normalize_text(
             shared.get("supplier_name", ""), (self._dict_purchase.get("normalize") or {}).get("supplier_name", {})
@@ -1097,30 +1484,30 @@ class PurchaseTab(QWidget):
             if not isinstance(item, dict):
                 continue
             name_data = item.get("name", {})
+            item_name_map = (self._dict_purchase.get("normalize") or {}).get("item_name", {})
             if isinstance(name_data, dict) and "main" in name_data:
+                main_val = apply_substitution(name_data.get("main", ""), item_name_map)
+                candidates = name_data.get("candidates") or []
+                if isinstance(candidates, (list, tuple, set)):
+                    candidates = [apply_substitution(c, item_name_map) for c in candidates]
                 name_data = {
                     **name_data,
-                    "main": normalize_text(
-                        name_data.get("main", ""),
-                        (self._dict_purchase.get("normalize") or {}).get("item_name", {}),
-                    ),
+                    "main": main_val,
+                    "candidates": candidates,
                 }
             else:
-                name_data = normalize_text(
-                    name_data,
-                    (self._dict_purchase.get("normalize") or {}).get("item_name", {}),
-                )
+                name_data = apply_substitution(name_data, item_name_map)
             self._set_item_combo(row, 0, name_data)
             self.items_table.setItem(row, 1, QTableWidgetItem(str(item.get("qty", 1))))
             self._set_item_combo(row, 2, item.get("price", {}))
             self._set_item_combo(row, 3, item.get("model", {}))
             self.items_table.setItem(row, 4, QTableWidgetItem(str(item.get("features", ""))))
 
-        self._fill_bulk_fields(shared or data)
+        self._fill_bulk_fields(data)
 
         self._last_ocr_normalized = {
             "shared": {
-                "date": self.date_edit.text(),
+                "date": self.date_edit.currentText(),
                 "supplier_name": self.supplier_combo.currentText() or self.supplier_name_edit.text(),
                 "supplier_address": self.supplier_address_edit.text(),
                 "permit_number": self.license_no_combo.currentText(),
@@ -1187,6 +1574,11 @@ class PurchaseTab(QWidget):
             if s and s not in values:
                 values.append(s)
 
+        if col == 0:
+            for word in self._get_item_name_words():
+                if word not in values:
+                    values.append(word)
+
         # 何も無ければ空文字1つだけ
         if not values:
             values.append("")
@@ -1198,6 +1590,11 @@ class PurchaseTab(QWidget):
             idx = combo.findText(str(main_val))
             if idx >= 0:
                 combo.setCurrentIndex(idx)
+
+        if col == 0:
+            completer = QCompleter(self._get_item_name_words(), combo)
+            completer.setCaseSensitivity(Qt.CaseInsensitive)
+            combo.setCompleter(completer)
 
         self.items_table.setCellWidget(row, col, combo)
 
@@ -1229,6 +1626,46 @@ class PurchaseTab(QWidget):
         if value is not None:
             edit.setText(str(value))
 
+    def _populate_bulk_combo(
+        self, combo: QComboBox, candidates: list[int], selected: int | None
+    ) -> None:
+        items: list[str] = []
+        for val in candidates:
+            text = str(val)
+            if text not in items:
+                items.append(text)
+        selected_text = "" if selected is None else str(selected)
+        if selected_text and selected_text not in items:
+            items.insert(0, selected_text)
+        if "0" not in items:
+            items.insert(0, "0")
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(items)
+            if selected_text:
+                combo.setCurrentText(selected_text)
+
+    def _recalc_bulk_total(self) -> int:
+        if not self._bulk_purchase_mode:
+            return 0
+        ship = self._to_int0(self.bulk_shipping_combo.currentText())
+        fee = self._to_int0(self.bulk_fee_combo.currentText())
+        subtotal = self._to_int0(self.bulk_item_subtotal_combo.currentText())
+        total = ship + fee + subtotal
+        self._ui_applying = True
+        try:
+            with QSignalBlocker(self.purchase_total_amount_edit):
+                self.purchase_total_amount_edit.setText(str(total))
+        finally:
+            self._ui_applying = False
+        return total
+
+    def _on_bulk_amount_changed(self) -> None:
+        if not self._bulk_purchase_mode or self._ui_applying:
+            return
+        self._recalc_bulk_total()
+        self._apply_bulk_unit_prices()
+
     def _fill_bulk_fields(self, form: dict | None) -> None:
         bulk_on = self.bulk_purchase_mode_checkbox.isChecked()
         print("[PURCHASE_OCR] bulk_on=", bulk_on)
@@ -1251,22 +1688,21 @@ class PurchaseTab(QWidget):
             "total",
             "amount_total",
             "purchase_total",
-            "合計金額",
-            "合計",
+            "purchase_amount",
         ]
         shipping_keys = [
             "shipping_total",
             "shipping",
             "postage",
-            "送料合計",
-            "送料",
+            "shipping_amount",
+            "purchase_shipping",
         ]
         fee_keys = [
             "fee_total",
             "fee",
             "commission",
-            "手数料合計",
-            "手数料",
+            "fee_amount",
+            "purchase_fee",
         ]
 
         total_val = pick_value(total_keys)
@@ -1281,20 +1717,28 @@ class PurchaseTab(QWidget):
             fee = self._to_int(self.purchase_fee_edit.text()) or 0
 
         total = self._to_int(total_val)
-        if total is None:
-            item_sum = 0
-            for row in range(self.items_table.rowCount()):
-                qty = self._to_int(self._get_item_text(row, 1)) or 1
-                price = self._to_int(self._get_item_text(row, 2)) or 0
-                item_sum += max(1, qty) * max(0, price)
-            total = item_sum + ship + fee
 
-        print("[PURCHASE_OCR] picked total/ship/fee=", total, ship, fee)
-        print("[PURCHASE_OCR] bulk widgets=", self.purchase_total_amount_edit, self.purchase_shipping_total_edit, self.purchase_fee_total_edit)
-        self.purchase_shipping_total_edit.setText(str(ship))
-        self.purchase_fee_total_edit.setText(str(fee))
+        raw_candidates = form_dict.get("amount_candidates") or []
+        candidates: list[int] = []
+        for val in raw_candidates:
+            conv = self._to_int(val)
+            if conv is not None and conv not in candidates:
+                candidates.append(conv)
+
+        item_subtotal = None
         if total is not None:
-            self.purchase_total_amount_edit.setText(str(total))
+            item_subtotal = total - ship - fee
+        elif candidates:
+            item_subtotal = max(candidates)
+
+        print("[PURCHASE_OCR] picked total/ship/fee/subtotal=", total, ship, fee, item_subtotal)
+        print("[PURCHASE_OCR] bulk widgets=", self.purchase_total_amount_edit, self.bulk_shipping_combo, self.bulk_fee_combo, self.bulk_item_subtotal_combo)
+
+        self._populate_bulk_combo(self.bulk_shipping_combo, candidates, ship)
+        self._populate_bulk_combo(self.bulk_fee_combo, candidates, fee)
+        self._populate_bulk_combo(self.bulk_item_subtotal_combo, candidates, item_subtotal)
+
+        self._recalc_bulk_total()
 
     def _col_index_by_header(self, label: str) -> int | None:
         for col in range(self.items_table.columnCount()):
@@ -1314,47 +1758,49 @@ class PurchaseTab(QWidget):
         return values
 
     def _apply_bulk_allocation(self) -> None:
-        if not self.bulk_purchase_mode_checkbox.isChecked():
+        self._apply_bulk_unit_prices()
+
+    def _ensure_bulk_row_count(self) -> None:
+        if not self._bulk_purchase_mode:
             return
-        n = max(1, self.split_count_spin.value())
-        total = self._to_int0(self.purchase_total_amount_edit.text())
-        ship_total = self._to_int0(self.purchase_shipping_total_edit.text())
-        fee_total = self._to_int0(self.purchase_fee_total_edit.text())
-        item_total = max(0, total - ship_total - fee_total)
+        split_count = self.split_count_spin.value()
+        if split_count <= 0:
+            return
+        current = self.items_table.rowCount()
+        if current < split_count:
+            for _ in range(split_count - current):
+                self.items_table.insertRow(self.items_table.rowCount())
+        elif current > split_count:
+            for row in range(current - 1, split_count - 1, -1):
+                self.items_table.removeRow(row)
 
-        unit_prices = self._split_with_remainder(item_total, n)
-        ship_alloc = self._split_with_remainder(ship_total, n)
-        fee_alloc = self._split_with_remainder(fee_total, n)
-
-        qty_col = self._col_index_by_header("数量")
-        price_col = self._col_index_by_header("単価")
-        ship_col = self._col_index_by_header("送料(按分)")
-        fee_col = self._col_index_by_header("手数料(按分)")
-
-        if self.items_table.rowCount() != n:
-            self.items_table.setRowCount(n)
-
-        self.items_table.blockSignals(True)
-        for row in range(n):
-            qty = 1
-            if qty_col is not None:
-                qty = self._to_int0(self._get_item_text(row, qty_col)) or 1
-
-            if price_col is not None:
-                price_item = QTableWidgetItem(str(unit_prices[row]))
-                price_item.setFlags(price_item.flags() & ~Qt.ItemIsEditable)
-                self.items_table.setItem(row, price_col, price_item)
-
-            if ship_col is not None:
-                ship_item = QTableWidgetItem(str(ship_alloc[row]))
-                ship_item.setFlags(ship_item.flags() & ~Qt.ItemIsEditable)
-                self.items_table.setItem(row, ship_col, ship_item)
-
-            if fee_col is not None:
-                fee_item = QTableWidgetItem(str(fee_alloc[row]))
-                fee_item.setFlags(fee_item.flags() & ~Qt.ItemIsEditable)
-                self.items_table.setItem(row, fee_col, fee_item)
-        self.items_table.blockSignals(False)
+    def _apply_bulk_unit_prices(self) -> None:
+        if not self._bulk_purchase_mode:
+            return
+        if self._ui_applying:
+            return
+        if self._bulk_applying:
+            return
+        self._bulk_applying = True
+        try:
+            split_count = self.split_count_spin.value()
+            if split_count <= 0:
+                return
+            total = self._to_int0(self.purchase_total_amount_edit.text())
+            if total <= 0:
+                return
+            self._ensure_bulk_row_count()
+            base = total // split_count
+            rem = total % split_count
+            self._ui_applying = True
+            with QSignalBlocker(self.items_table), QSignalBlocker(self.purchase_total_amount_edit):
+                for row in range(split_count):
+                    self.items_table.setItem(row, 1, QTableWidgetItem("1"))
+                    row_price = base + (1 if row < rem else 0)
+                    self.items_table.setItem(row, 2, QTableWidgetItem(str(row_price)))
+        finally:
+            self._ui_applying = False
+            self._bulk_applying = False
 
 # === Items テーブルの列幅調整 ===
         from PySide6.QtWidgets import QHeaderView
@@ -1388,6 +1834,7 @@ class SalesTab(QWidget):
         self._setup_ui_elements()
         self._setup_layout()
         self._connect_signals()
+        self._refresh_sales_platform_candidates()
 
     # ---------- UI Helpers ----------
     def _create_candidate_row(self) -> tuple[QComboBox, QLineEdit, QWidget]:
@@ -1411,7 +1858,6 @@ class SalesTab(QWidget):
         self.sales_row_spin = QSpinBox()
         self.sales_row_spin.setRange(0, 1_000_000)
         self.sales_row_spin.setValue(0)
-        self._dict_sales = load_sales_dict()
 
         # Candidate fields
         self.s_date_candidate_combo, self.s_date_main_input, self.s_date_row = self._create_candidate_row()
@@ -1442,8 +1888,6 @@ class SalesTab(QWidget):
         self.s_fee_input.setEditable(True)
         self.s_shipping_input.setEditable(True)
         self.platform_candidate_combo.setEditable(False)
-        self._populate_sales_platforms()
-        self._populate_sales_dict_choices()
 
     def _setup_layout(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -1484,26 +1928,32 @@ class SalesTab(QWidget):
         self.append_btn.clicked.connect(self.on_append)
         # No platform change handler needed; dropdown-only.
 
-    def _populate_sales_platforms(self) -> None:
-        current = self.platform_candidate_combo.currentText()
-        self.platform_candidate_combo.blockSignals(True)
-        self.platform_candidate_combo.clear()
-        self.platform_candidate_combo.addItem("")
-        for p in self._platforms:
-            self.platform_candidate_combo.addItem(str(p))
-        self.platform_candidate_combo.setCurrentText(current)
-        self.platform_candidate_combo.blockSignals(False)
+    def _refresh_sales_platform_candidates(self) -> None:
+        platforms = load_sales_platforms() or []
+        cleaned = []
+        for p in platforms:
+            val = str(p).strip()
+            if val:
+                cleaned.append(val)
+        self._platforms = cleaned
+
+        combos = []
+        for attr in ("sales_platform_combo", "platform_combo", "s_platform_input", "platform_candidate_combo"):
+            combo = getattr(self, attr, None)
+            if isinstance(combo, QComboBox):
+                combos.append(combo)
+
+        for combo in combos:
+            current = combo.currentText()
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem("")
+                combo.addItems(cleaned)
+                if current:
+                    combo.setCurrentText(current)
 
     def reload_platforms(self) -> None:
-        self._platforms = load_sales_platforms()
-        self._populate_sales_platforms()
-
-    def _populate_sales_dict_choices(self) -> None:
-        choices = [""] + [str(c) for c in self._dict_sales.get("platform_choices", [])]
-        self.platform_candidate_combo.blockSignals(True)
-        self.platform_candidate_combo.clear()
-        self.platform_candidate_combo.addItems(choices)
-        self.platform_candidate_combo.blockSignals(False)
+        self._refresh_sales_platform_candidates()
 
     def _set_candidate_fields(self, combo: QComboBox, line_edit: QLineEdit, data: Dict[str, Any]) -> None:
         """Set candidate combo and line_edit using data in {"main": "...", "candidates": [...]} format."""
@@ -1534,6 +1984,58 @@ class SalesTab(QWidget):
                 combo.setCurrentIndex(idx)
         combo.blockSignals(False)
 
+    def _collect_date_candidates(self, data: Dict[str, Any]) -> list[str]:
+        def from_field(value: Any) -> list[str]:
+            if isinstance(value, dict):
+                raw = []
+                main_val = value.get("main")
+                if main_val not in (None, ""):
+                    raw.append(str(main_val))
+                candidates = value.get("candidates") or []
+                if isinstance(candidates, (list, tuple, set)):
+                    raw.extend([str(c) for c in candidates if c not in (None, "")])
+                return raw
+            if value not in (None, ""):
+                return [str(value)]
+            return []
+
+        candidates: list[str] = []
+        for key in ("date", "issue_date", "order_date", "transaction_date"):
+            candidates += from_field(data.get(key))
+
+        raw_text = data.get("raw_text") or data.get("text") or data.get("raw")
+        if not raw_text and isinstance(getattr(self, "_last_ocr_raw", None), dict):
+            raw_text = (
+                self._last_ocr_raw.get("raw_text")
+                or self._last_ocr_raw.get("text")
+                or self._last_ocr_raw.get("raw")
+            )
+        if isinstance(raw_text, str):
+            candidates += extract_date_candidates(raw_text)
+
+        normalized = [normalize_date_str(c) for c in candidates if c not in (None, "")]
+        unique = _dedupe_preserve(normalized)
+        return _sort_dates_desc(unique)
+
+    def _apply_date_candidates(
+        self,
+        combo: QComboBox,
+        candidates: list[str],
+        preferred: str | None = None,
+    ) -> None:
+        preferred_norm = normalize_date_str(preferred or "")
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(candidates or [""])
+            if preferred_norm:
+                idx = combo.findText(preferred_norm)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                elif candidates:
+                    combo.setCurrentIndex(0)
+            elif candidates:
+                combo.setCurrentIndex(0)
+
     def _on_ocr_import_clicked(self):
         file_path, _ = QFileDialog.getOpenFileName(self, get_text("ocr_import_btn"), "", "Images (*.png *.jpg *.jpeg *.pdf)")
         if not file_path:
@@ -1553,7 +2055,9 @@ class SalesTab(QWidget):
         print(f"DEBUG: Sales Data Keys: {list(data.keys())}")
         print(f"DEBUG: Sales Data: {data}")
 
+        date_candidates = self._collect_date_candidates(data)
         self._set_candidate_fields(self.s_date_candidate_combo, self.s_date_main_input, data.get("date", {}))
+        self._apply_date_candidates(self.s_date_candidate_combo, date_candidates, self.s_date_candidate_combo.currentText())
         self._set_candidate_fields(self.txn_id_candidate_combo, self.txn_id_main_input, data.get("transaction_id", {}))
         self._set_candidate_fields(self.buyer_name_candidate_combo, self.buyer_name_main_input, data.get("buyer_name", {}))
         self._set_candidate_fields(self.buyer_address_candidate_combo, self.buyer_address_main_input, data.get("buyer_address", {}))
@@ -1611,18 +2115,27 @@ class SalesTab(QWidget):
             "shipping": safe_int(self.s_shipping_input.currentText()),
         }
 
-    def _on_append_clicked(self) -> None:
-        data = self._collect_sales_data_from_ui()
-        if not data.get("spreadsheet_id"):
-            QMessageBox.warning(self, "Error", get_text("gs_id_missing_err"))
+    def on_append(self):
+        shared, items = self.read_form()
+        rows = build_sales_rows(shared, items)
+        sheet_id = env.get_spreadsheet_id()
+
+        if not sheet_id:
+            QMessageBox.warning(self, "Error", "Please provide a Spreadsheet ID.")
             return
 
         try:
-            # Simulated append; replace with actual GoogleSheetIO if available
-            # google_sheet_io.append_data(data)
-            QMessageBox.information(self, "Success", get_text("append_success_msg"))
-        except Exception as exc:
-            QMessageBox.critical(self, "Error", str(exc))
+            if shared.row_no and shared.row_no > 0:
+                # Adjust because the sheet writer uses a header row internally.
+                row_no = max(1, int(shared.row_no) - 1)
+                sheets.upsert_rows_at(sheet_id, row_no, rows)
+            else:
+                sheets.append_rows(sheet_id, rows)
+
+            QMessageBox.information(self, "Success", "Rows appended to Google Sheet.")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", str(e))
+
 
     def read_form(self) -> Tuple[SalesShared, List[SalesItem]]:
         """Read values from the UI and convert to SalesShared and SalesItem list (single row)."""
@@ -1743,7 +2256,7 @@ class MainWindow(QMainWindow):
             active_tab = self.tabs.tabText(self.tabs.currentIndex())
 
             purchase_state = {
-                "date": self.purchase_tab.date_edit.text(),
+                "date": self.purchase_tab.date_edit.currentText(),
                 "supplier_name": self.purchase_tab.supplier_combo.currentText() or self.purchase_tab.supplier_name_edit.text(),
                 "supplier_address": self.purchase_tab.supplier_address_edit.text(),
                 "permit_number": self.purchase_tab.license_no_combo.currentText(),
@@ -1761,7 +2274,7 @@ class MainWindow(QMainWindow):
                     }
                     for row in range(self.purchase_tab.items_table.rowCount())
                 ],
-                "normalized_date": normalize_date(self.purchase_tab.date_edit.text()),
+                "normalized_date": normalize_date_str(self.purchase_tab.date_edit.currentText()),
             }
 
             sales_state = {
@@ -1774,7 +2287,10 @@ class MainWindow(QMainWindow):
                 "total_price": self.sales_tab.s_price_input.currentText(),
                 "fee": self.sales_tab.s_fee_input.currentText(),
                 "shipping": self.sales_tab.s_shipping_input.currentText(),
-                "normalized_date": normalize_date(self.sales_tab.s_date_candidate_combo.currentText() or self.sales_tab.s_date_main_input.text()),
+                "normalized_date": normalize_date_str(
+                    self.sales_tab.s_date_candidate_combo.currentText()
+                    or self.sales_tab.s_date_main_input.text()
+                ),
             }
 
             settings_state = {
